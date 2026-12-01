@@ -1,0 +1,5 @@
+{
+  "rewrites": [
+    { "source": "/api/:path*", "destination": "https://server-kcj1b0q9s-safa-kawares-projects.vercel.app/api/:path*" }
+  ]
+}
