@@ -10,7 +10,7 @@ r.use(requireAuth); // only signed-in users can spend AI calls
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
-const EXTRACT_SYSTEM = `You extract a cooking recipe from text. The text may come from a web page, pasted notes, or a YouTube video (its title, description and spoken transcript). Use only information that is present; never invent ingredients or steps. If a quantity is not stated, set it to null. ${RECIPE_SHAPE}`;
+const EXTRACT_SYSTEM = `You extract a cooking recipe from text. The text may be structured recipe data, a web page, pasted notes, or a YouTube video's title, description and transcript. Use only information that is present; never invent ingredients or steps. If a quantity is not stated, set it to null. Convert ISO 8601 durations like PT30M or PT1H15M into minutes. ${RECIPE_SHAPE}`;
 const CHEF_SYSTEM = `You are a creative home-cooking chef. Create one original, realistic recipe that matches the request. ${RECIPE_SHAPE}`;
 
 function checkUrl(raw) {
@@ -32,30 +32,84 @@ const isYouTube = (u) => /(^|\.)youtube\.com$/.test(u.hostname) || u.hostname ==
 
 async function fetchHtml(url, extraHeaders = {}) {
   const res = await fetch(url, {
-    headers: { "User-Agent": BROWSER_UA, "Accept-Language": "en-US,en;q=0.9", ...extraHeaders },
+    headers: {
+      "User-Agent": BROWSER_UA,
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9",
+      ...extraHeaders,
+    },
     signal: AbortSignal.timeout(15000),
   });
-  if (!res.ok) throw new Error(`Could not open that page (${res.status})`);
+  if (!res.ok) throw new Error(`could not open that page (${res.status})`);
   return res.text();
 }
 
-async function fetchPageText(url) {
-  const html = await fetchHtml(url);
-  const $ = cheerio.load(html);
-
-  // Many recipe sites embed clean structured data; grab it first.
-  let ld = "";
-  $('script[type="application/ld+json"]').each((_, el) => {
-    const t = $(el).contents().text();
-    if (t.includes("Recipe")) ld += t + "\n";
-  });
-
-  $("script, style, nav, footer, header, noscript, svg, iframe").remove();
-  const body = $("body").text().replace(/\s+/g, " ").trim();
-  return (ld ? `STRUCTURED DATA:\n${ld.slice(0, 8000)}\n\n` : "") + `PAGE TEXT:\n${body.slice(0, 8000)}`;
+// ---------- recipe data embedded in the page (JSON-LD) ----------
+function findRecipeNode(data) {
+  const stack = Array.isArray(data) ? [...data] : [data];
+  while (stack.length) {
+    const n = stack.pop();
+    if (!n || typeof n !== "object") continue;
+    if (Array.isArray(n)) {
+      stack.push(...n);
+      continue;
+    }
+    const t = n["@type"];
+    if ((Array.isArray(t) ? t : [t]).includes("Recipe")) return n;
+    if (n["@graph"]) stack.push(...[].concat(n["@graph"]));
+  }
+  return null;
 }
 
-// Turns a JSON string body (as it appears inside the page) back into normal text
+function flattenSteps(x) {
+  if (!x) return [];
+  if (typeof x === "string") return [x];
+  if (Array.isArray(x)) return x.flatMap(flattenSteps);
+  if (x.itemListElement) return flattenSteps(x.itemListElement);
+  return x.text ? [x.text] : x.name ? [x.name] : [];
+}
+
+function recipeNodeToText(n) {
+  const list = (v) => (Array.isArray(v) ? v : v ? [v] : []);
+  return [
+    `TITLE: ${n.name || ""}`,
+    `DESCRIPTION: ${String(n.description || "").slice(0, 500)}`,
+    `YIELD: ${list(n.recipeYield).join(", ")}`,
+    `PREP TIME: ${n.prepTime || ""}   COOK TIME: ${n.cookTime || ""}`,
+    `INGREDIENTS:\n${list(n.recipeIngredient).join("\n")}`,
+    `STEPS:\n${flattenSteps(n.recipeInstructions).join("\n")}`,
+  ].join("\n");
+}
+
+async function fetchPageText(u) {
+  const html = await fetchHtml(u);
+  const $ = cheerio.load(html);
+
+  // 1) Clean structured recipe data, if the site provides it
+  let structured = null;
+  $('script[type="application/ld+json"]').each((_, el) => {
+    if (structured) return;
+    try {
+      const node = findRecipeNode(JSON.parse($(el).contents().text()));
+      if (node) structured = node;
+    } catch {
+      /* ignore bad JSON */
+    }
+  });
+  if (structured) return `RECIPE DATA:\n${recipeNodeToText(structured)}`.slice(0, 9000);
+
+  // 2) Otherwise the readable text of the page, without the noise
+  $(
+    "script, style, nav, footer, header, aside, form, noscript, svg, iframe, [class*='comment'], [id*='comment'], [class*='advert'], [class*='cookie']"
+  ).remove();
+  let text = ($("article").length ? $("article") : $("main").length ? $("main") : $("body")).text();
+  text = text.replace(/\s+/g, " ").trim();
+  if (text.length < 800) text = $("body").text().replace(/\s+/g, " ").trim();
+  if (text.length < 300) throw new Error("the page had almost no readable text (it may block servers or need JavaScript)");
+  return `PAGE TEXT:\n${text.slice(0, 10000)}`;
+}
+
+// ---------- YouTube: the recipe lives in the description and/or captions ----------
 const unquote = (s) => {
   try {
     return JSON.parse(`"${s}"`);
@@ -64,9 +118,8 @@ const unquote = (s) => {
   }
 };
 
-// YouTube: the recipe lives in the description and/or the captions, not in the page body
-async function fetchYouTubeText(url) {
-  const html = await fetchHtml(url, { Cookie: "CONSENT=YES+1; SOCS=CAI" });
+async function fetchYouTubeText(u) {
+  const html = await fetchHtml(u, { Cookie: "CONSENT=YES+1; SOCS=CAI" });
   const $ = cheerio.load(html);
 
   const title = $('meta[property="og:title"]').attr("content") || $("title").text() || "";
@@ -77,8 +130,10 @@ async function fetchYouTubeText(url) {
   const capMatch = html.match(/"captionTracks":\[\{"baseUrl":"((?:[^"\\]|\\.)*)"/);
   if (capMatch) {
     try {
-      const capUrl = unquote(capMatch[1]);
-      const xml = await fetch(capUrl, { headers: { "User-Agent": BROWSER_UA }, signal: AbortSignal.timeout(15000) }).then((x) => x.text());
+      const xml = await fetch(unquote(capMatch[1]), {
+        headers: { "User-Agent": BROWSER_UA },
+        signal: AbortSignal.timeout(15000),
+      }).then((x) => x.text());
       const $c = cheerio.load(xml, { xmlMode: true });
       transcript = $c("text")
         .map((_, el) => $c(el).text())
@@ -93,9 +148,7 @@ async function fetchYouTubeText(url) {
   }
 
   if (description.trim().length < 20 && !transcript) {
-    throw new Error(
-      "I couldn't read a description or captions for this video. Copy the recipe from the video and use the Paste text option."
-    );
+    throw new Error("no readable description or captions for this video");
   }
   return (
     `VIDEO TITLE: ${title}\n\nVIDEO DESCRIPTION:\n${description.slice(0, 5000)}` +
@@ -103,23 +156,46 @@ async function fetchYouTubeText(url) {
   );
 }
 
+// ---------- fallback: a free "reader" service that fetches the page for us ----------
+async function fetchViaReader(u) {
+  const res = await fetch(`https://r.jina.ai/${u.toString()}`, {
+    headers: { Accept: "text/plain", "User-Agent": BROWSER_UA },
+    signal: AbortSignal.timeout(30000),
+  });
+  if (!res.ok) throw new Error(`the reader service returned ${res.status}`);
+  const text = (await res.text()).trim();
+  if (text.length < 300) throw new Error("the reader service returned too little text");
+  return `PAGE TEXT (via reader):\n${text.slice(0, 12000)}`;
+}
+
 r.post("/import-url", async (req, res) => {
+  let u;
   try {
-    const u = checkUrl(req.body?.url);
-    const video = isYouTube(u);
-    const text = video ? await fetchYouTubeText(u.toString()) : await fetchPageText(u.toString());
-    const recipe = normalizeRecipe(await askGroqJSON(EXTRACT_SYSTEM, `Source URL: ${u}\n\n${text}`));
-    if (!recipe.title || !recipe.ingredients.length) {
-      return res.status(422).json({
-        error: video
-          ? "I couldn't find a full recipe in that video's description or captions. Copy the ingredients and steps from the video and use Paste text."
-          : "Couldn't find a recipe on that page. Try the Paste text option instead.",
-      });
-    }
-    res.json({ recipe: { ...recipe, sourceUrl: u.toString() } });
+    u = checkUrl(req.body?.url);
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    return res.status(400).json({ error: e.message });
   }
+
+  const video = isYouTube(u);
+  const sources = [() => (video ? fetchYouTubeText(u.toString()) : fetchPageText(u.toString())), () => fetchViaReader(u)];
+  const problems = [];
+
+  for (const getText of sources) {
+    try {
+      const text = await getText();
+      const recipe = normalizeRecipe(await askGroqJSON(EXTRACT_SYSTEM, `Source URL: ${u}\n\n${text}`));
+      if (recipe.title && recipe.ingredients.length) {
+        return res.json({ recipe: { ...recipe, sourceUrl: u.toString() } });
+      }
+      problems.push("no recipe found in the text");
+    } catch (e) {
+      problems.push(e.message.slice(0, 140));
+    }
+  }
+
+  res.status(422).json({
+    error: `Couldn't extract a recipe from that link (${problems.join("; ")}). Try another link, or copy the recipe text and use Paste text.`,
+  });
 });
 
 r.post("/parse-text", async (req, res) => {
@@ -146,7 +222,7 @@ r.post("/generate", async (req, res) => {
     }
     // Save it right away (private) so every AI recipe lives in the database
     const id = await insertRecipe(req.user.id, recipe, { imageUrl: "", sourceUrl: "", isPublic: false, isAi: true });
-res.json({ recipe: await getRecipe(id, req.user.id) });
+    res.json({ recipe: await getRecipe(id, req.user.id) });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
