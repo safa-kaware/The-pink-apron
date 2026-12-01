@@ -1,0 +1,15 @@
+name: Add a new AI recipe
+on:
+  schedule:
+    - cron: "7 * * * *"
+  workflow_dispatch:
+
+jobs:
+  kitchen:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ask the backend to add a recipe if one is due
+        run: |
+          curl --fail-with-body -sS --max-time 280 \
+            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
+            "${{ secrets.BACKEND_URL }}/api/cron/kitchen"
