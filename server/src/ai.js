@@ -2,8 +2,12 @@ const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
 export const CATEGORIES = ["Breakfast", "Lunch", "Dinner", "Dessert", "Snack", "Drink", "Other"];
 
 export const RECIPE_SHAPE = `Return ONLY a JSON object with exactly this shape:
-{"title": string, "description": string (1-2 sentences), "category": one of "Breakfast","Lunch","Dinner","Dessert","Snack","Drink","Other", "servings": number, "prepTime": number (minutes), "cookTime": number (minutes), "ingredients": [{"name": string, "quantity": number or null, "unit": string}], "steps": [string], "tags": [string]}
-Rules: quantities must be plain decimal numbers (write 0.5, never 1/2). Put the unit (g, ml, cup, tbsp, tsp, etc.) in "unit" and use "" for countable items like eggs. Keep ingredient names clean (for example "chopped onion"). Steps must be short, clear, in order, and without numbering.`;
+{"title": string, "description": string (1-2 sentences), "category": one of "Breakfast","Lunch","Dinner","Dessert","Snack","Drink","Other", "servings": number, "prepTime": number (minutes), "cookTime": number (minutes), "ingredients": [{"group": string, "name": string, "quantity": number or null, "unit": string}], "steps": [string], "tags": [string]}
+Rules:
+- List EVERY individual ingredient with its exact quantity and unit. Never summarize a component as one item: never write "sauce", "slaw", "marinade", "coating" or "dressing" as an ingredient. List what goes into each one.
+- Use "group" for the part of the dish an ingredient belongs to, for example "For the chicken", "For the marinade", "For the coating", "For the coleslaw", "For the sauce", "To serve". Use "" only when the recipe has a single component.
+- Quantities are plain decimal numbers (write 0.5, never 1/2). Put the unit (g, ml, cup, tbsp, tsp, etc.) in "unit" and use "" for countable items like eggs. Keep names clean, for example "chopped onion". Include salt, pepper, oil and spices with their amounts, or use a null quantity with unit "to taste".
+- Steps must be complete and detailed: keep temperatures, times, amounts and techniques, and say which component each step is about. One clear action per step, in order, no numbering, and no one-line summaries.`;
 
 export async function askGroqJSON(system, user) {
   if (!process.env.GROQ_API_KEY) throw new Error("GROQ_API_KEY is missing in server/.env");
@@ -14,8 +18,9 @@ export async function askGroqJSON(system, user) {
       Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
     },
     body: JSON.stringify({
-      model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
+      model: process.env.GROQ_MODEL || "openai/gpt-oss-120b",
       temperature: 0.3,
+      max_completion_tokens: 8000,
       response_format: { type: "json_object" },
       messages: [
         { role: "system", content: system },
@@ -39,9 +44,10 @@ export function normalizeRecipe(raw = {}) {
   };
   const ingredients = (Array.isArray(raw.ingredients) ? raw.ingredients : [])
     .map((i) => {
-      if (typeof i === "string") return { name: i.trim(), quantity: null, unit: "" };
+      if (typeof i === "string") return { group: "", name: i.trim(), quantity: null, unit: "" };
       const q = i.quantity === null || i.quantity === undefined || i.quantity === "" ? null : Number(i.quantity);
       return {
+        group: String(i.group || "").trim(),
         name: String(i.name || "").trim(),
         quantity: Number.isFinite(q) ? q : null,
         unit: String(i.unit || "").trim(),

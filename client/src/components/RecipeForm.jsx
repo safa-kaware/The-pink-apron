@@ -5,7 +5,7 @@ import { api } from "../api";
 import { CATEGORIES, inputCls } from "../utils";
 import RecipeImage from "./RecipeImage";
 
-const blankIng = { name: "", quantity: "", unit: "" };
+const blankIng = { name: "", quantity: "", unit: "", group: "" };
 
 function toForm(r) {
   return {
@@ -16,7 +16,12 @@ function toForm(r) {
     prepTime: r?.prepTime || 0,
     cookTime: r?.cookTime || 0,
     ingredients: r?.ingredients?.length
-      ? r.ingredients.map((i) => ({ name: i.name, quantity: i.quantity ?? "", unit: i.unit || "" }))
+      ? r.ingredients.map((i) => ({
+          name: i.name,
+          quantity: i.quantity ?? "",
+          unit: i.unit || "",
+          group: i.group || "",
+        }))
       : [{ ...blankIng }],
     steps: r?.steps?.length ? [...r.steps] : [""],
     tags: (r?.tags || []).join(", "),
@@ -53,9 +58,11 @@ const MODES = [
 
 const label = "mb-1.5 block text-xs font-medium text-stone-600";
 const sectionTitle = "text-xs font-semibold uppercase tracking-widest text-pink-500";
-const ingGrid = "grid grid-cols-[4.5rem_5.5rem_minmax(0,1fr)_2rem] items-center gap-2";
+const ingGrid = "grid grid-cols-[4.5rem_5.5rem_minmax(0,1fr)_2rem] items-start gap-2";
 const iconBtn =
   "flex h-8 w-8 items-center justify-center rounded-full text-stone-400 hover:bg-pink-50 hover:text-pink-600";
+const smallInput =
+  "w-full rounded-xl border border-pink-200 bg-white px-3 py-1 text-xs focus:border-pink-400 focus:ring-2 focus:ring-pink-200 focus:outline-none";
 
 export default function RecipeForm({ initial, onClose, onSaved }) {
   const [f, setF] = useState(() => toForm(initial));
@@ -123,6 +130,7 @@ export default function RecipeForm({ initial, onClose, onSaved }) {
           name: i.name.trim(),
           quantity: i.quantity === "" ? null : Number(i.quantity),
           unit: i.unit.trim(),
+          group: (i.group || "").trim(),
         })),
       steps: f.steps.map((s) => s.trim()).filter(Boolean),
       tags: f.tags.split(",").map((t) => t.trim()).filter(Boolean),
@@ -272,7 +280,7 @@ export default function RecipeForm({ initial, onClose, onSaved }) {
                 <div className={`${ingGrid} mb-1 mt-3 px-1 text-[11px] font-medium text-stone-400`}>
                   <span>Qty</span>
                   <span>Unit</span>
-                  <span>Ingredient</span>
+                  <span>Ingredient and section</span>
                   <span />
                 </div>
                 <div className="space-y-2">
@@ -293,16 +301,24 @@ export default function RecipeForm({ initial, onClose, onSaved }) {
                         onChange={(e) => updateIng(i, { unit: e.target.value })}
                         className={inputCls}
                       />
-                      <input
-                        placeholder="Ingredient"
-                        value={ing.name}
-                        onChange={(e) => updateIng(i, { name: e.target.value })}
-                        className={inputCls}
-                      />
+                      <div className="space-y-1">
+                        <input
+                          placeholder="Ingredient"
+                          value={ing.name}
+                          onChange={(e) => updateIng(i, { name: e.target.value })}
+                          className={inputCls}
+                        />
+                        <input
+                          placeholder="Section (optional), e.g. For the coleslaw"
+                          value={ing.group || ""}
+                          onChange={(e) => updateIng(i, { group: e.target.value })}
+                          className={smallInput}
+                        />
+                      </div>
                       <button
                         type="button"
                         onClick={() => set("ingredients", f.ingredients.filter((_, j) => j !== i))}
-                        className={iconBtn}
+                        className={`${iconBtn} mt-1`}
                         aria-label="Remove ingredient"
                       >
                         <Trash2 className="h-4 w-4" />
@@ -312,7 +328,10 @@ export default function RecipeForm({ initial, onClose, onSaved }) {
                 </div>
                 <button
                   type="button"
-                  onClick={() => set("ingredients", [...f.ingredients, { ...blankIng }])}
+                  onClick={() => {
+                    const lastGroup = f.ingredients[f.ingredients.length - 1]?.group || "";
+                    set("ingredients", [...f.ingredients, { ...blankIng, group: lastGroup }]);
+                  }}
                   className="mt-3 flex items-center gap-1 text-sm font-medium text-pink-600 hover:text-pink-700"
                 >
                   <Plus className="h-4 w-4" /> Add ingredient

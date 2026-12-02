@@ -231,26 +231,35 @@ export default function RecipeDetail({
                   </div>
                 </div>
 
-                <ul className="mt-4 divide-y divide-pink-50">
-                  {recipe.ingredients.map((ing, i) => {
-                    const line = ingredientLine(ing, scale);
-                    return (
-                      <li key={i} className="flex items-center justify-between py-2">
-                        <span>{line}</span>
-                        <button
-                          onClick={() => {
-                            grocery.addItems([line], recipe.title);
-                            toast.success("Added to grocery list");
-                          }}
-                          className="no-print rounded-full p-1.5 text-pink-500 hover:bg-pink-50"
-                          title="Add to grocery list"
-                        >
-                          <Plus className="h-4 w-4" />
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
+                <ul className="mt-4">
+  {recipe.ingredients.map((ing, i) => {
+    const line = ingredientLine(ing, scale);
+    const showGroup = ing.group && ing.group !== recipe.ingredients[i - 1]?.group;
+    return (
+      <li key={i} className={showGroup ? "mt-5 first:mt-0" : ""}>
+        {showGroup && (
+          <p className="mb-1 border-b border-pink-100 pb-1 text-sm font-semibold uppercase tracking-wide text-pink-600">
+            {ing.group}
+          </p>
+        )}
+        <div className="flex items-center justify-between border-b border-pink-50 py-2">
+          <span>{line}</span>
+          <button
+            onClick={() => {
+              grocery.addItems([line], recipe.title);
+              toast.success("Added to grocery list");
+            }}
+            className="no-print rounded-full p-1.5 text-pink-500 hover:bg-pink-50"
+            title="Add to grocery list"
+          >
+            <Plus className="h-4 w-4" />
+          </button>
+        </div>
+      </li>
+    );
+  })}
+</ul>
+                         
                 <button onClick={addAll} className="no-print mt-3 rounded-full bg-pink-500 px-5 py-2 text-sm font-medium text-white hover:bg-pink-600">
                   Add all to grocery list
                 </button>

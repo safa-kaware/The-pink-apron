@@ -10,8 +10,10 @@ r.use(requireAuth); // only signed-in users can spend AI calls
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
-const EXTRACT_SYSTEM = `You extract a cooking recipe from text. The text may be structured recipe data, a web page, pasted notes, or a YouTube video's title, description and transcript. Use only information that is present; never invent ingredients or steps. If a quantity is not stated, set it to null. Convert ISO 8601 durations like PT30M or PT1H15M into minutes. ${RECIPE_SHAPE}`;
-const CHEF_SYSTEM = `You are a creative home-cooking chef. Create one original, realistic recipe that matches the request. ${RECIPE_SHAPE}`;
+const EXTRACT_SYSTEM = `You extract a COMPLETE cooking recipe from text. The text may contain structured recipe data, a recipe card, the page text, pasted notes, or a YouTube video's title, description and transcript. Several parts may describe the same recipe: combine them and use the most detailed information from each.
+Recipes often have several components (for example chicken marinade, coating, coleslaw, sauce and buns). Extract EVERY ingredient of EVERY component with its exact quantity and unit, and put it under the right "group". Extract ALL steps with their full detail (temperatures, times, amounts). Never summarize or shorten, and never invent anything that is not in the text. If a quantity is missing, use null. Convert ISO 8601 durations like PT30M or PT1H15M into minutes. ${RECIPE_SHAPE}`;
+
+const CHEF_SYSTEM = `You are a creative home-cooking chef. Create one original, realistic, detailed recipe that matches the request. ${RECIPE_SHAPE}`;
 
 function checkUrl(raw) {
   let u;
@@ -65,7 +67,10 @@ function flattenSteps(x) {
   if (!x) return [];
   if (typeof x === "string") return [x];
   if (Array.isArray(x)) return x.flatMap(flattenSteps);
-  if (x.itemListElement) return flattenSteps(x.itemListElement);
+  if (x.itemListElement) {
+    const inner = flattenSteps(x.itemListElement);
+    return x.name ? [`[SECTION: ${x.name}]`, ...inner] : inner;
+  }
   return x.text ? [x.text] : x.name ? [x.name] : [];
 }
 
@@ -81,11 +86,23 @@ function recipeNodeToText(n) {
   ].join("\n");
 }
 
+// Long stories come before the recipe on most blogs: start reading at the real ingredient list
+function focusOnRecipe(text, limit) {
+  for (const m of text.matchAll(/ingredients/gi)) {
+    if (/\d/.test(text.slice(m.index, m.index + 200))) {
+      const start = Math.max(0, m.index - 150);
+      return text.slice(start, start + limit);
+    }
+  }
+  return text.slice(0, limit);
+}
+
 async function fetchPageText(u) {
   const html = await fetchHtml(u);
   const $ = cheerio.load(html);
+  const parts = [];
 
-  // 1) Clean structured recipe data, if the site provides it
+  // 1) Structured recipe data, if the site provides it
   let structured = null;
   $('script[type="application/ld+json"]').each((_, el) => {
     if (structured) return;
@@ -96,17 +113,32 @@ async function fetchPageText(u) {
       /* ignore bad JSON */
     }
   });
-  if (structured) return `RECIPE DATA:\n${recipeNodeToText(structured)}`.slice(0, 9000);
+  if (structured) parts.push(`STRUCTURED RECIPE DATA:\n${recipeNodeToText(structured).slice(0, 5000)}`);
 
-  // 2) Otherwise the readable text of the page, without the noise
-  $(
-    "script, style, nav, footer, header, aside, form, noscript, svg, iframe, [class*='comment'], [id*='comment'], [class*='advert'], [class*='cookie']"
-  ).remove();
+  // 2) The recipe card used by popular recipe plugins
+  $("script, style, nav, footer, header, aside, form, noscript, svg, iframe").remove();
+  const cardSel = [
+    ".wprm-recipe-container",
+    ".tasty-recipes",
+    ".mv-create-card",
+    ".recipe-card",
+    "[class*='recipe-card']",
+    "[itemtype*='schema.org/Recipe']",
+  ].join(",");
+  const cardText = $(cardSel).first().text().replace(/\s+/g, " ").trim();
+  if (cardText.length > 200) parts.push(`RECIPE CARD TEXT:\n${cardText.slice(0, 6000)}`);
+
+  // 3) The page text itself, starting at the ingredient list
+  $("[class*='comment'], [id*='comment'], [class*='advert'], [class*='cookie']").remove();
   let text = ($("article").length ? $("article") : $("main").length ? $("main") : $("body")).text();
   text = text.replace(/\s+/g, " ").trim();
   if (text.length < 800) text = $("body").text().replace(/\s+/g, " ").trim();
-  if (text.length < 300) throw new Error("the page had almost no readable text (it may block servers or need JavaScript)");
-  return `PAGE TEXT:\n${text.slice(0, 10000)}`;
+  if (text.length >= 300) parts.push(`PAGE TEXT:\n${focusOnRecipe(text, parts.length ? 4000 : 10000)}`);
+
+  if (!parts.length) {
+    throw new Error("the page had almost no readable text (it may block servers or need JavaScript)");
+  }
+  return parts.join("\n\n");
 }
 
 // ---------- YouTube: the recipe lives in the description and/or captions ----------
@@ -163,10 +195,13 @@ async function fetchViaReader(u) {
     signal: AbortSignal.timeout(30000),
   });
   if (!res.ok) throw new Error(`the reader service returned ${res.status}`);
-  const text = (await res.text()).trim();
+  const text = (await res.text()).replace(/[ \t]+/g, " ").trim();
   if (text.length < 300) throw new Error("the reader service returned too little text");
-  return `PAGE TEXT (via reader):\n${text.slice(0, 12000)}`;
+  return `PAGE TEXT (via reader):\n${focusOnRecipe(text, 12000)}`;
 }
+
+// Higher = more complete recipe
+const score = (x) => x.ingredients.length * 3 + Math.min(x.steps.join(" ").length / 100, 20);
 
 r.post("/import-url", async (req, res) => {
   let u;
@@ -179,19 +214,24 @@ r.post("/import-url", async (req, res) => {
   const video = isYouTube(u);
   const sources = [() => (video ? fetchYouTubeText(u.toString()) : fetchPageText(u.toString())), () => fetchViaReader(u)];
   const problems = [];
+  let best = null;
 
   for (const getText of sources) {
     try {
       const text = await getText();
       const recipe = normalizeRecipe(await askGroqJSON(EXTRACT_SYSTEM, `Source URL: ${u}\n\n${text}`));
       if (recipe.title && recipe.ingredients.length) {
-        return res.json({ recipe: { ...recipe, sourceUrl: u.toString() } });
+        if (!best || score(recipe) > score(best)) best = recipe;
+        if (recipe.ingredients.length >= 6 && recipe.steps.length >= 3) break; // good enough
+      } else {
+        problems.push("no recipe found in the text");
       }
-      problems.push("no recipe found in the text");
     } catch (e) {
       problems.push(e.message.slice(0, 140));
     }
   }
+
+  if (best) return res.json({ recipe: { ...best, sourceUrl: u.toString() } });
 
   res.status(422).json({
     error: `Couldn't extract a recipe from that link (${problems.join("; ")}). Try another link, or copy the recipe text and use Paste text.`,
@@ -202,7 +242,7 @@ r.post("/parse-text", async (req, res) => {
   try {
     const text = String(req.body?.text || "").trim();
     if (text.length < 20) return res.status(400).json({ error: "Paste a bit more text" });
-    const recipe = normalizeRecipe(await askGroqJSON(EXTRACT_SYSTEM, text.slice(0, 10000)));
+    const recipe = normalizeRecipe(await askGroqJSON(EXTRACT_SYSTEM, text.slice(0, 12000)));
     if (!recipe.title || !recipe.ingredients.length) {
       return res.status(422).json({ error: "Couldn't find a recipe in that text" });
     }
