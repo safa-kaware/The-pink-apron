@@ -11,7 +11,10 @@ const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
 const EXTRACT_SYSTEM = `You extract a COMPLETE cooking recipe from text. The text may contain structured recipe data, a recipe card, the page text, pasted notes, or a YouTube video's title, description and transcript. Several parts may describe the same recipe: combine them and use the most detailed information from each.
-Recipes often have several components (for example chicken marinade, coating, coleslaw, sauce and buns). Extract EVERY ingredient of EVERY component with its exact quantity and unit, and put it under the right "group". Extract ALL steps with their full detail (temperatures, times, amounts). Never summarize or shorten, and never invent anything that is not in the text. If a quantity is missing, use null. Convert ISO 8601 durations like PT30M or PT1H15M into minutes. ${RECIPE_SHAPE}`;
+Recipes often have several components (for example chicken marinade, coating, coleslaw, sauce and buns). Extract EVERY ingredient of EVERY component with its exact quantity and unit, and put it under the right "group". Extract ALL steps with their full detail (temperatures, times, amounts). The steps array must never be empty when the text contains any instructions. Never summarize or shorten, and never invent anything that is not in the text. If a quantity is missing, use null. Convert ISO 8601 durations like PT30M or PT1H15M into minutes. ${RECIPE_SHAPE}`;
+
+const STEPS_SYSTEM = `You extract the cooking instructions of a recipe from source text. Return ONLY a JSON object: {"steps": [string]}.
+Include EVERY step in order, with all temperatures, times, amounts and techniques. Say which component each step is about (for example the chicken, the coleslaw or the sauce). One clear action per step, no numbering. Never invent steps that are not in the text. If the text contains no cooking instructions, return {"steps": []}.`;
 
 const CHEF_SYSTEM = `You are a creative home-cooking chef. Create one original, realistic, detailed recipe that matches the request. ${RECIPE_SHAPE}`;
 
@@ -97,6 +100,33 @@ function focusOnRecipe(text, limit) {
   return text.slice(0, limit);
 }
 
+// Start reading at the Instructions / Method section
+function focusOnInstructions(text, limit) {
+  const cooking = /\b(heat|add|mix|stir|cook|bake|fry|place|combine|whisk|remove|serve|preheat|season|dredge|chop|slice)\b/i;
+  for (const m of text.matchAll(/(instructions|directions|method|preparation|how to make)/gi)) {
+    if (cooking.test(text.slice(m.index, m.index + 600))) {
+      return text.slice(Math.max(0, m.index - 50), m.index + limit);
+    }
+  }
+  return text.slice(-limit);
+}
+
+async function findSteps(recipe, fullText) {
+  try {
+    const out = await askGroqJSON(
+      STEPS_SYSTEM,
+      `Recipe: ${recipe.title}\nIngredients: ${recipe.ingredients.map((i) => i.name).join(", ")}\n\nSource text:\n${focusOnInstructions(fullText, 10000)}`
+    );
+    return (Array.isArray(out.steps) ? out.steps : [])
+      .map((s) => (typeof s === "string" ? s : s?.text || s?.step || ""))
+      .map((s) => String(s).trim())
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+// Each source returns { text: what we send to the AI, full: the whole page text for the steps pass }
 async function fetchPageText(u) {
   const html = await fetchHtml(u);
   const $ = cheerio.load(html);
@@ -126,19 +156,19 @@ async function fetchPageText(u) {
     "[itemtype*='schema.org/Recipe']",
   ].join(",");
   const cardText = $(cardSel).first().text().replace(/\s+/g, " ").trim();
-  if (cardText.length > 200) parts.push(`RECIPE CARD TEXT:\n${cardText.slice(0, 6000)}`);
+  if (cardText.length > 200) parts.push(`RECIPE CARD TEXT:\n${cardText.slice(0, 7000)}`);
 
   // 3) The page text itself, starting at the ingredient list
   $("[class*='comment'], [id*='comment'], [class*='advert'], [class*='cookie']").remove();
-  let text = ($("article").length ? $("article") : $("main").length ? $("main") : $("body")).text();
-  text = text.replace(/\s+/g, " ").trim();
-  if (text.length < 800) text = $("body").text().replace(/\s+/g, " ").trim();
-  if (text.length >= 300) parts.push(`PAGE TEXT:\n${focusOnRecipe(text, parts.length ? 4000 : 10000)}`);
+  let body = ($("article").length ? $("article") : $("main").length ? $("main") : $("body")).text();
+  body = body.replace(/\s+/g, " ").trim();
+  if (body.length < 800) body = $("body").text().replace(/\s+/g, " ").trim();
+  if (body.length >= 300) parts.push(`PAGE TEXT:\n${focusOnRecipe(body, parts.length ? 7000 : 12000)}`);
 
   if (!parts.length) {
     throw new Error("the page had almost no readable text (it may block servers or need JavaScript)");
   }
-  return parts.join("\n\n");
+  return { text: parts.join("\n\n"), full: body.slice(0, 40000) };
 }
 
 // ---------- YouTube: the recipe lives in the description and/or captions ----------
@@ -182,10 +212,10 @@ async function fetchYouTubeText(u) {
   if (description.trim().length < 20 && !transcript) {
     throw new Error("no readable description or captions for this video");
   }
-  return (
+  const text =
     `VIDEO TITLE: ${title}\n\nVIDEO DESCRIPTION:\n${description.slice(0, 5000)}` +
-    (transcript ? `\n\nVIDEO TRANSCRIPT (spoken, may be auto-generated):\n${transcript.slice(0, 9000)}` : "")
-  );
+    (transcript ? `\n\nVIDEO TRANSCRIPT (spoken, may be auto-generated):\n${transcript.slice(0, 9000)}` : "");
+  return { text, full: text };
 }
 
 // ---------- fallback: a free "reader" service that fetches the page for us ----------
@@ -197,11 +227,12 @@ async function fetchViaReader(u) {
   if (!res.ok) throw new Error(`the reader service returned ${res.status}`);
   const text = (await res.text()).replace(/[ \t]+/g, " ").trim();
   if (text.length < 300) throw new Error("the reader service returned too little text");
-  return `PAGE TEXT (via reader):\n${focusOnRecipe(text, 12000)}`;
+  return { text: `PAGE TEXT (via reader):\n${focusOnRecipe(text, 12000)}`, full: text.slice(0, 40000) };
 }
 
-// Higher = more complete recipe
-const score = (x) => x.ingredients.length * 3 + Math.min(x.steps.join(" ").length / 100, 20);
+// A recipe with real steps beats one without
+const score = (x) =>
+  x.ingredients.length * 3 + (x.steps.length >= 2 ? 40 : 0) + Math.min(x.steps.join(" ").length / 100, 20);
 
 r.post("/import-url", async (req, res) => {
   let u;
@@ -216,11 +247,16 @@ r.post("/import-url", async (req, res) => {
   const problems = [];
   let best = null;
 
-  for (const getText of sources) {
+  for (const getSource of sources) {
     try {
-      const text = await getText();
+      const { text, full } = await getSource();
       const recipe = normalizeRecipe(await askGroqJSON(EXTRACT_SYSTEM, `Source URL: ${u}\n\n${text}`));
       if (recipe.title && recipe.ingredients.length) {
+        // Second pass: steps missing or too thin, so search the whole page for the instructions
+        if (recipe.steps.length < 2) {
+          const steps = await findSteps(recipe, full);
+          if (steps.length > recipe.steps.length) recipe.steps = steps;
+        }
         if (!best || score(recipe) > score(best)) best = recipe;
         if (recipe.ingredients.length >= 6 && recipe.steps.length >= 3) break; // good enough
       } else {
@@ -245,6 +281,10 @@ r.post("/parse-text", async (req, res) => {
     const recipe = normalizeRecipe(await askGroqJSON(EXTRACT_SYSTEM, text.slice(0, 12000)));
     if (!recipe.title || !recipe.ingredients.length) {
       return res.status(422).json({ error: "Couldn't find a recipe in that text" });
+    }
+    if (recipe.steps.length < 2) {
+      const steps = await findSteps(recipe, text);
+      if (steps.length > recipe.steps.length) recipe.steps = steps;
     }
     res.json({ recipe });
   } catch (e) {
