@@ -90,35 +90,55 @@ export async function addKitchenRecipe() {
   return { title: r.title, category: r.category };
 }
 
-// Adds one recipe if the last one is old enough. Called by the hourly job.
-export async function runKitchenIfDue() {
+// Adds a new recipe if one is due. The hourly job calls this.
+// minGapMin: shortest time allowed since the last recipe (blocks accidental double runs).
+export async function runKitchenIfDue({ minGapMin, catchUp = true } = {}) {
   const everyMin = Math.max(5, Number(process.env.AUTO_RECIPE_EVERY_MIN) || 60);
-  const max = Number(process.env.KITCHEN_MAX) || 300;
+  const max = Number(process.env.KITCHEN_MAX) || 1000;
+  const gapMin = minGapMin ?? Math.max(10, Math.round(everyMin * 0.4)); // about 24 min for a 60 min interval
   const kid = await getKitchenId();
   const row = await one(
     `SELECT COUNT(*)::int AS n, EXTRACT(EPOCH FROM (now() - MAX(created_at)))::int AS age
      FROM recipes WHERE user_id = $1`,
     [kid]
   );
-  if (row.n >= max) return { skipped: "recipe limit reached" };
-  // small tolerance so a slightly early or late trigger doesn't skip a whole hour
-  if (row.n > 0 && row.age < everyMin * 60 - 120) {
-    return { skipped: `last recipe was ${Math.round(row.age / 60)} min ago` };
+
+  if (row.n >= max) {
+    return { skipped: `recipe limit reached (${row.n}/${max}). Raise KITCHEN_MAX to keep adding` };
   }
-  return { added: await addKitchenRecipe() };
+  const ageMinutes = row.n > 0 ? Math.round(row.age / 60) : null;
+  if (row.n > 0 && row.age < gapMin * 60) {
+    return { skipped: `last recipe was ${ageMinutes} min ago`, ageMinutes };
+  }
+
+  // If runs were missed (GitHub can delay or skip them), catch up with up to 2 recipes
+  const missed = row.n > 0 && catchUp ? Math.floor(row.age / (everyMin * 60)) : 1;
+  const want = Math.min(2, Math.max(1, missed));
+
+  const added = [];
+  for (let i = 0; i < want; i++) {
+    try {
+      added.push(await addKitchenRecipe());
+    } catch (e) {
+      if (!added.length) throw e; // nothing added at all: report the error
+      break; // keep what we already added
+    }
+  }
+  return { added, ageMinutes };
 }
 
-// Local development only: check once a minute
+// Local development only: check once a minute, strictly once per interval
 export function startLocalScheduler() {
   if (String(process.env.AUTO_RECIPES).toLowerCase() === "off") return;
+  const everyMin = Math.max(5, Number(process.env.AUTO_RECIPE_EVERY_MIN) || 60);
   let running = false;
   let pauseUntil = 0;
   const tick = async () => {
     if (running || Date.now() < pauseUntil) return;
     running = true;
     try {
-      const r = await runKitchenIfDue();
-      if (r.added) console.log(`[kitchen] added "${r.added.title}" (${r.added.category})`);
+      const r = await runKitchenIfDue({ minGapMin: everyMin, catchUp: false });
+      for (const a of r.added || []) console.log(`[kitchen] added "${a.title}" (${a.category})`);
     } catch (e) {
       pauseUntil = Date.now() + 10 * 60 * 1000;
       console.log("[kitchen] skipped, will retry later:", e.message.slice(0, 160));
